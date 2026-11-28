@@ -1,5 +1,6 @@
 <?php
 include 'set.php';
+require_once 'exceptions.php';
 
 function parseHeaders($headerString) {
 
@@ -33,9 +34,54 @@ function parseHeaders($headerString) {
 
 }
 
+function getRequestHeaders(): array {
+    if (function_exists('getallheaders')) {
+        return getallheaders();
+    }
+
+    if (function_exists('apache_request_headers')) {
+        return apache_request_headers();
+    }
+
+    $headers = [];
+    foreach ($_SERVER as $name => $value) {
+        if (str_starts_with($name, 'HTTP_')) {
+            $headerName = str_replace(' ', '-', ucwords(strtolower(str_replace('_', ' ', substr($name, 5)))));
+            $headers[$headerName] = $value;
+        }
+    }
+
+    return $headers;
+}
+
 $userAgent = $_SERVER['HTTP_USER_AGENT'] ?? '';
 $isJavaClient = preg_match('/(?:Java\/|Apache-HttpClient\/)/i', $userAgent) === 1;
-$requestHeaders = apache_request_headers();
+$requestHeaders = getRequestHeaders();
+$requestBody = file_get_contents('php://input');
+if ($requestBody === false) {
+    throw new RuntimeException('Unable to read the request body.');
+}
+$contentType = strtolower(trim(explode(';', $requestHeaders['Content-Type'] ?? $_SERVER['CONTENT_TYPE'] ?? '', 2)[0]));
+$isJsonRequest = $contentType === 'application/json' || str_ends_with($contentType, '+json');
+$body = $isJsonRequest ? json_decode($requestBody) : ($requestBody === '' ? null : $requestBody);
+$requestParams = array_merge($_GET, $_POST);
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    header('Allow: GET, POST, HEAD, OPTIONS');
+    http_response_code(204);
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'HEAD') {
+    header('Allow: GET, POST, HEAD, OPTIONS');
+    http_response_code(200);
+    exit;
+}
+
+$displayMatches = [];
+obfuscateSqlInjectionValues($requestParams, $displayMatches, 'Params');
+obfuscateSqlInjectionValues($requestHeaders, $displayMatches, 'Requestheaders');
+obfuscateSqlInjectionValues($body, $displayMatches, 'Payload');
 
 function renderRequestTable($params, $headers) {
     echo '<table border="1"><thead><tr><th>Paramname</th><th>Value</th></tr></thead><tbody>';
@@ -58,11 +104,38 @@ function renderRequestTable($params, $headers) {
     echo '</tbody></table>';
 }
 
+function renderObfuscatedValuesTable($matches) {
+    if (empty($matches)) {
+        return;
+    }
+
+    echo '<h3>Original values (stored log uses scenario labels)</h3>';
+    echo '<table border="1"><thead><tr><th>Path</th><th>Scenario</th><th>Original value</th></tr></thead><tbody>';
+    foreach ($matches as $match) {
+        echo '<tr><td>' . htmlspecialchars($match['path'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+            . '</td><td>' . htmlspecialchars($match['scenario'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+            . '</td><td>' . htmlspecialchars($match['original'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+            . '</td></tr>';
+    }
+    echo '</tbody></table>';
+}
+
+function renderRequestPayload(mixed $payload, bool $isJson): void {
+    if ($payload === null) {
+        return;
+    }
+
+    $displayValue = $isJson
+        ? json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        : (string) $payload;
+    echo '<h3>' . ($isJson ? 'JSON payload' : 'Raw request body') . '</h3><pre>'
+        . htmlspecialchars($displayValue === false ? '' : $displayValue, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+        . '</pre>';
+}
 
 
-if(empty($_REQUEST)){
 
-	$body = json_decode(file_get_contents("php://input"));
+if(empty($requestParams)){
 
 		?>
 
@@ -81,6 +154,8 @@ if(empty($_REQUEST)){
 
 		if (!$isJavaClient) {
 			renderRequestTable([], $requestHeaders);
+			renderRequestPayload($body, $isJsonRequest);
+			renderObfuscatedValuesTable($displayMatches);
 		}
 
 		// print_r($body);
@@ -142,7 +217,7 @@ if(empty($_REQUEST)){
 
 					if ($isJavaClient && isset($_GET['message'])) {
 
-					 echo 'action='.$_GET['action'].'&message='.$_GET['message'].'&errorCode='.$_GET['message'].'&merchantUniqueId='.date("d-m-Y h:m:s").date("H:i:s").rand(1, 10000);
+						 echo 'action='.$_GET['action'].'&message='.$_GET['message'].'&errorCode='.$_GET['message'].'&merchantUniqueId='.date('d-m-Y H:i:s').rand(1, 10000);
 
 						
 
@@ -158,7 +233,7 @@ if(empty($_REQUEST)){
 
 	};
 
-	if (!empty($_REQUEST) && !$isJavaClient) {
+	if (!empty($requestParams) && !$isJavaClient) {
 		?>
 <html>
 <head>
@@ -166,7 +241,9 @@ if(empty($_REQUEST)){
 </head>
 <body>
 	<h2>Incoming request</h2>
-	<?php renderRequestTable($_REQUEST, $requestHeaders); ?>
+	<?php renderRequestTable($requestParams, $requestHeaders); ?>
+	<?php renderRequestPayload($body, $isJsonRequest); ?>
+	<?php renderObfuscatedValuesTable($displayMatches); ?>
 </body>
 </html>
 		<?php
@@ -176,17 +253,17 @@ if(empty($_REQUEST)){
 
 $main  = array();
 
-$main['server_name'] = $_SERVER['SERVER_NAME'];
+$main['server_name'] = $_SERVER['SERVER_NAME'] ?? '';
 
-$main['remote_addr'] = $_SERVER['REMOTE_ADDR'];
+$main['remote_addr'] = $_SERVER['REMOTE_ADDR'] ?? '';
 
 foreach ($requestHeaders as $key => $value) {
 
-	$strkey = mb_strtolower($key);
+	$strkey = strtolower($key);
 
 	// echo $strkey .'-' . $value. '</br>';
 
-  $main[$strkey] = addslashes($value);
+  $main[$strkey] = $value;
 
 }
 
@@ -196,19 +273,19 @@ $main['URI'] = 'DMN';
 
 $dmncontent = array();
 
-if (!empty($_REQUEST) || !empty(file_get_contents("php://input"))) {
+if (!empty($requestParams) || !empty($requestBody)) {
 
 	$dmncontent = array(
 
 
 
-		'Date' =>  date("d-m-Y")." ".date("H:i:s"),
+		'Date' => date('d-m-Y H:i:s'),
 
 		'Requestheaders' => $main,
 
-		'Params' => $_REQUEST,
+		'Params' => $requestParams,
 
-		'Payload'=> json_decode(file_get_contents("php://input"))
+		'Payload'=> $body
 
 	);
 
@@ -218,7 +295,7 @@ if (!empty($_REQUEST) || !empty(file_get_contents("php://input"))) {
 
 	$dmncontent = array(
 
-		'Date' =>  date("d-m-Y")." ".date("H:i:s"),
+		'Date' => date('d-m-Y H:i:s'),
 
 		'Requestheaders' => $main,
 
@@ -229,13 +306,20 @@ if (!empty($_REQUEST) || !empty(file_get_contents("php://input"))) {
 }
 
 
-$sqlparams = json_encode($dmncontent, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+$obfuscatedMatches = [];
+$storedContent = obfuscateSqlInjectionValues($dmncontent, $obfuscatedMatches);
+$sqlparams = json_encode($storedContent, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
 
 
 try {
 
-    $conn = new PDO("mysql:host=$servername;dbname=$dbname", $username, $password);
+    $conn = new PDO(
+        "mysql:host=$servername;dbname=$dbname;charset=utf8mb4",
+        $username,
+        $password,
+        [PDO::ATTR_EMULATE_PREPARES => false]
+    );
 
     // set the PDO error mode to exception
 
@@ -243,7 +327,6 @@ try {
 
 
 
- //   $sql = "INSERT INTO log (JSON)  VALUES ('$sqlparams');";
 $sql = "INSERT INTO `log` (`JSON`) VALUES (:payload)";
 
 $stmt = $conn->prepare($sql);               // <-- prepare on $pdo
@@ -266,7 +349,7 @@ $stmt->execute();
     {
 
    error_log($e->getMessage());
-   echo "Databse operation failed.";
+   // Logging must not corrupt the HTTP response or disclose database availability.
 
     }
 
@@ -275,24 +358,6 @@ $stmt->execute();
 	$conn = null;
 
 
-
-
-
-// mysqli
-
-
-
-$s = array('HTTP_HOST' =>  $_SERVER['HTTP_HOST'],
-
-						'HTTP_USER_AGENT' => $_SERVER['HTTP_USER_AGENT'],
-
-						'REMOTE_ADDR' => $_SERVER['REMOTE_ADDR']
-
- );
-
-$sqlparams = $_REQUEST;
-
-;
 
 
 
