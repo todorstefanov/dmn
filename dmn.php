@@ -82,6 +82,7 @@ $displayMatches = [];
 obfuscateSqlInjectionValues($requestParams, $displayMatches, 'Params');
 obfuscateSqlInjectionValues($requestHeaders, $displayMatches, 'Requestheaders');
 obfuscateSqlInjectionValues($body, $displayMatches, 'Payload');
+logSqlInjectionMatches($displayMatches);
 
 function renderRequestTable($params, $headers) {
     echo '<table border="1"><thead><tr><th>Paramname</th><th>Value</th></tr></thead><tbody>';

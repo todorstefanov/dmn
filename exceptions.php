@@ -23,6 +23,26 @@ function detectSqlInjectionScenario(string $value): ?string
     return null;
 }
 
+/** Append each request containing a detected SQL injection pattern to exceptions.log. */
+function logSqlInjectionMatches(array $matches): void
+{
+    if ($matches === []) {
+        return;
+    }
+
+    $entry = [
+        'timestamp' => date(DATE_ATOM),
+        'method' => $_SERVER['REQUEST_METHOD'] ?? '',
+        'uri' => $_SERVER['REQUEST_URI'] ?? '',
+        'remote_addr' => $_SERVER['REMOTE_ADDR'] ?? '',
+        'matches' => $matches,
+    ];
+    $line = json_encode($entry, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($line !== false) {
+        file_put_contents(__DIR__ . '/exceptions.log', $line . PHP_EOL, FILE_APPEND | LOCK_EX);
+    }
+}
+
 function obfuscateSqlInjectionValues(mixed $value, array &$matches, string $path = '$'): mixed
 {
     if (is_string($value)) {
